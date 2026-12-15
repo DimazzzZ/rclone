@@ -747,6 +747,11 @@ func (f *Fs) listM1(ctx context.Context, dirPath string, offset int, limit int) 
 	)
 	err = f.pacer.Call(func() (bool, error) {
 		res, err = f.srv.CallJSON(ctx, &opts, nil, &info)
+		// The server now and then answers a folder listing with a 400
+		// that names no reason; the same folder lists fine moments later.
+		if apiErr, ok := err.(*api.FileErrorResponse); ok && apiErr.Status == 400 && apiErr.Body.Home.Error == "" {
+			return true, err
+		}
 		return shouldRetry(ctx, res, err, f, &opts)
 	})
 
