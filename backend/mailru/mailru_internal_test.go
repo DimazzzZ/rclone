@@ -112,38 +112,52 @@ func TestListM1Paging(t *testing.T) {
 	assert.Equal(t, []string{"0", "2", "4"}, offsets)
 }
 
-// TestListM1RetryEmpty400 checks that a folder listing answered with a
-// bare 400, which the server sends now and then for a folder that lists
-// fine a moment later, is retried instead of failing the listing.
-func TestListM1RetryEmpty400(t *testing.T) {
-	var attempts atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		if attempts.Add(1) == 1 {
-			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"email":"user@mail.ru","body":{"home":{"value":"/dir","error":""}},"time":1,"status":400}`))
-			return
-		}
-		var info api.FolderInfoResponse
-		info.Body.Kind = "folder"
-		info.Body.Count.Files = 1
-		info.Body.List = []api.ListItem{{Kind: "file", Home: "/dir/file", Hash: strings.Repeat("00", mrhash.Size)}}
-		require.NoError(t, json.NewEncoder(w).Encode(&info))
-	}))
-	defer server.Close()
+// TestListM1Retry checks that a folder listing whose first answer is a
+// transient error is retried, and that the retry names the folder again
+// rather than sending an empty body. The bare 400 is what the server sends
+// now and then for a folder that lists fine a moment later.
+func TestListM1Retry(t *testing.T) {
+	for _, first := range []struct {
+		status int
+		body   string
+	}{
+		{http.StatusBadRequest, `{"email":"user@mail.ru","body":{"home":{"value":"/dir","error":""}},"time":1,"status":400}`},
+		{http.StatusBadGateway, `<html>502 Bad Gateway</html>`},
+	} {
+		t.Run(strconv.Itoa(first.status), func(t *testing.T) {
+			var attempts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				require.NoError(t, err)
+				assert.Equal(t, "home=%2Fdir", string(body), "every attempt must name the folder")
+				if attempts.Add(1) == 1 {
+					w.WriteHeader(first.status)
+					_, _ = w.Write([]byte(first.body))
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				var info api.FolderInfoResponse
+				info.Body.Kind = "folder"
+				info.Body.Count.Files = 1
+				info.Body.List = []api.ListItem{{Kind: "file", Home: "/dir/file", Hash: strings.Repeat("00", mrhash.Size)}}
+				require.NoError(t, json.NewEncoder(w).Encode(&info))
+			}))
+			defer server.Close()
 
-	ctx := context.Background()
-	f := &Fs{
-		srv:    rest.NewClient(server.Client()).SetRoot(server.URL),
-		source: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}),
-		pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(10*time.Millisecond))),
+			ctx := context.Background()
+			f := &Fs{
+				srv:    rest.NewClient(server.Client()).SetRoot(server.URL),
+				source: oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "token"}),
+				pacer:  fs.NewPacer(ctx, pacer.NewDefault(pacer.MinSleep(time.Millisecond), pacer.MaxSleep(10*time.Millisecond))),
+			}
+			f.srv.SetErrorHandler(errorHandler)
+
+			entries, err := f.listM1(ctx, "/dir", 0, maxInt32)
+			require.NoError(t, err)
+			assert.Len(t, entries, 1)
+			assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
+		})
 	}
-	f.srv.SetErrorHandler(errorHandler)
-
-	entries, err := f.listM1(ctx, "/dir", 0, maxInt32)
-	require.NoError(t, err)
-	assert.Len(t, entries, 1)
-	assert.Equal(t, int32(2), attempts.Load(), "expected exactly one failed attempt and one retry")
 }
 
 // TestListM1No400RetryWithReason checks that a 400 that names its reason
